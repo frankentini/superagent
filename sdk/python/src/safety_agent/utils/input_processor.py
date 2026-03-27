@@ -187,13 +187,44 @@ async def _extract_pdf_pages(data: bytes) -> list[str]:
     return pages
 
 
-async def _fetch_url(url: str) -> ProcessedInput:
-    """Fetch content from a URL and return as ProcessedInput."""
-    # Validate URL for security before making any network requests
+async def _fetch_url(url: str, *, max_redirects: int = 10) -> ProcessedInput:
+    """Fetch content from a URL and return as ProcessedInput.
+
+    Redirects are followed manually so that every intermediate URL is
+    validated against the same SSRF rules applied to the initial request.
+    This prevents attackers from using an open-redirect on a public host
+    to reach internal/private IP addresses.
+    """
+    # Validate the initial URL
     _validate_url(url)
-    
+
+    current_url = url
     async with httpx.AsyncClient() as client:
-        response = await client.get(url, follow_redirects=True, timeout=30.0)
+        for _attempt in range(max_redirects + 1):
+            response = await client.get(
+                current_url, follow_redirects=False, timeout=30.0
+            )
+
+            # If this is a redirect, validate the target before following
+            if response.is_redirect:
+                location = response.headers.get("location")
+                if not location:
+                    raise RuntimeError("Redirect response missing Location header")
+
+                # Resolve relative redirects against the current URL
+                redirect_url = str(httpx.URL(current_url).join(location))
+
+                # Validate the redirect target against SSRF rules
+                _validate_url(redirect_url)
+
+                current_url = redirect_url
+                continue
+
+            break
+        else:
+            raise RuntimeError(
+                f"Too many redirects (>{max_redirects}) while fetching URL"
+            )
 
         if response.status_code != 200:
             raise RuntimeError(
